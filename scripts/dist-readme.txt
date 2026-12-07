@@ -9,34 +9,22 @@ front of crowds stay solid. The game's files are never touched.
 Project page and source: https://github.com/Trinculo54/WreckingBall
 
 
-New in 1.3.3
+New in 1.3.4
 ~~~~~~~~~~~~
 
-  - Works next to mods that hook the same game code, such as
-    NitroSystem (FnFNitro). With one of those installed, 1.3.0 turned
-    the falling telephone poles, logs, debris clean-up and solid
-    concrete pylons off, though the MODS page still showed them On.
-    Now both mods run.
-  - A hook the platform won't allow now turns off only what needs it,
-    for everything but the breakable trees, fences and clutter: the
-    falling poles, logs and debris clean-up (the world update), the
-    solid pylons, the size of logs and falling poles, the pieces broken
-    trees throw away from the orchards, fences keeping their own look,
-    and the skills' timing. WreckingBall.log says which. The trees,
-    fences and clutter still need all of their hooks: if the platform
-    refuses one of those, WreckingBall changes nothing, and its log says
-    "hooking failed".
-  - A crash when hitting a telephone pole is fixed. It could happen once
-    the last car to break something had gone, such as an AI car that
-    drove out of range, or after a car change. A pole's slowdown now
-    only ever goes to your own car, never an AI car.
-  - With the falling poles switched off, the concrete pylons are still
-    solid, broken trees away from the orchards still throw pieces you
-    can see, and loose fences still keep their own look.
-  - This zip has FH2 Mod Platform 2.8.0, as both d3dcompiler_47.dll and
-    DWrite.dll, so it works on Azimuth 1.0.3. If another mod's zip puts
-    a platform older than 2.2.0 back, the title screen now says to
-    reinstall WreckingBall, instead of the mod quietly not starting.
+  - Safer when the game unloads something WreckingBall is looking at.
+    The mod reads the game's memory as areas load and unload, with a
+    guard around each read so that memory the game has just freed makes
+    it skip a step, not close the game. Twelve of those guards didn't
+    cover everything they were meant to, and one that did catch a
+    problem could leave the game frozen a moment later. All of them now
+    do their job. Nothing else about how things break has changed.
+  - A log from a tree that a Drivatar or a traffic car broke comes out
+    by that car. It used to appear next to your own car, wherever you
+    were. Thanks to qiangqiang101 for the fix.
+  - This zip has FH2 Mod Platform 2.9.2, the newest (it was 2.8.0), so
+    extracting WreckingBall no longer puts an older platform back over
+    the one a newer mod came with.
 
 
 Requirements
@@ -65,7 +53,7 @@ fh2-mods. Each mod's zip ships the platform it was built with, and older
 ones only have d3dcompiler_47.dll, so extract this zip last, or extract
 it again after installing a mod with an older platform.
 
-This zip has platform 2.8.0, and WreckingBall runs on 2.2.0 or newer.
+This zip has platform 2.9.2, and WreckingBall runs on 2.2.0 or newer.
 The switches in the game need 2.3.0 (the sliders 2.4.0, the MODS tab
 2.5.0), and loose fences keep their own look from 2.6.0. If the title
 screen says "Old FH2 Mod Platform: reinstall WreckingBall", another
