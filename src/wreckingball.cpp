@@ -98,6 +98,55 @@ constexpr uintptr_t RVA_TEMPLATE_QUERY = 0x12CC1A0; // collision template grid q
 constexpr uintptr_t RVA_HOLDER_LOAD    = 0x12B2500; // make a collision instance's template available (holder)
 constexpr uintptr_t RVA_TEMPLATE_RES_VT = 0x2EB43C0; // StreamedPhysics::CollisionTemplateResource vftable
 
+// ---- guards -----------------------------------------------------------------
+// With this compiler a __try block only catches a fault in a call made inside it (at any depth).
+// A read written straight in the block isn't covered, and a block with no call in it gets no
+// handler at all. So guarded code here is always a lambda handed to guarded(): the one thing in
+// its __try is the call to that lambda, which is never inlined, so everything in the lambda is
+// covered. guarded() says whether the code ran to its end.
+//
+// A caught fault runs no destructors on its way out either, so a std::lock_guard held at the time
+// would stay locked for good and hang the next thread to want it. Locks are taken with Lock,
+// which notes them per thread, and guarded() lets go of the ones taken inside it when it catches
+// a fault. The noting is done in calls that are never inlined: written straight into Lock, the
+// compiler sees the count go up and down again around code that, as far as it knows, can't leave
+// early, and drops both.
+thread_local std::mutex* t_locks[8];
+thread_local int t_nLocks = 0;
+__attribute__((noinline)) void lock_noted(std::mutex& m) {
+    m.lock();
+    if (t_nLocks < 8) t_locks[t_nLocks] = &m;
+    ++t_nLocks;
+}
+__attribute__((noinline)) void unlock_noted(std::mutex& m) {
+    --t_nLocks;
+    m.unlock();
+}
+struct Lock {
+    std::mutex& m;
+    explicit Lock(std::mutex& mu) : m(mu) { lock_noted(m); }
+    ~Lock() { unlock_noted(m); }
+    Lock(const Lock&)            = delete;
+    Lock& operator=(const Lock&) = delete;
+};
+void drop_locks(int depth) {
+    while (t_nLocks > depth) {
+        --t_nLocks;
+        if (t_nLocks < 8) t_locks[t_nLocks]->unlock();
+    }
+}
+template <class F> bool guarded(F&& body) {
+    const int depth = t_nLocks;
+    bool ok         = false;
+    __try {
+        body();
+        ok = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        drop_locks(depth);
+    }
+    return ok;
+}
+
 // ---- logging ----------------------------------------------------------------
 std::mutex g_logLock;
 FILE* g_log = nullptr;
@@ -110,7 +159,7 @@ void logf(const char* fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    std::lock_guard<std::mutex> l(g_logLock);
+    Lock l(g_logLock);
     if (!g_log) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
@@ -192,7 +241,7 @@ inline bool bar_ok(const TrunkNode* t) {
 
 int trunk_add(float x, float y, float z, float size = 1.0f) {
     if (!g_trunkPool) return -1;
-    std::lock_guard<std::mutex> l(g_trunkLock);
+    Lock l(g_trunkLock);
     int cx = trunk_cell(x), cz = trunk_cell(z);
     uint32_t b = trunk_bucket(cx, cz);
     for (int32_t i = g_trunkHead[b].load(std::memory_order_relaxed); i >= 0; i = g_trunkPool[i].next) {
@@ -284,7 +333,7 @@ std::mutex g_cloneLock;
 uint8_t* get_clone(uint8_t* table, int tier) {
     uint8_t* src = o_defLookup(table, 0xFFFF0000u | (uint32_t)(tree_def(table, false) & 0xFFFF));
     if (src != g_cloneSource.load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> l(g_cloneLock);
+        Lock l(g_cloneLock);
         if (src != g_cloneSource.load()) {
             for (auto& c : g_clone) c.store(nullptr);
             g_cloneSource.store(src, std::memory_order_release);
@@ -295,7 +344,7 @@ uint8_t* get_clone(uint8_t* table, int tier) {
     }
     uint8_t* c = g_clone[tier].load(std::memory_order_acquire);
     if (c) return c;
-    std::lock_guard<std::mutex> l(g_cloneLock);
+    Lock l(g_cloneLock);
     if ((c = g_clone[tier].load())) return c;
     // copies live for the whole session (a few KB); never freed, so a reload can't leave them dangling
     c = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -345,14 +394,14 @@ bool readable(const void* p, size_t n) {
 }
 void dump_defs(uint8_t* table) {
     if (!g_dumpDefs || g_defsDumped.exchange(1)) return;
-    __try {
+    if (!guarded([&] {
         uint8_t** list = *reinterpret_cast<uint8_t***>(table + 8);
         FILE* f = _wfopen((std::wstring(g_api->azimuth_dir) + L"\\fh2-mods\\WreckingBall-defs.txt").c_str(), L"w");
         if (!f) return;
         fprintf(f, "index | name (from the audio list) | mass | radius | breakSpeedMph | model | type/effect | pieces\n");
         int found = 0, misses = 0;
         // the table has no count we know of: walk until 64 entries in a row aren't definitions.
-        // Every pointer is checked with VirtualQuery before it's read (no nested __try).
+        // Every pointer is checked with VirtualQuery before it's read.
         for (size_t i = 0; i < 4096 && misses < 64; ++i) {
             if (!readable(list + i, 8)) break;
             uint8_t* d = list[i];
@@ -376,7 +425,7 @@ void dump_defs(uint8_t* table) {
         logf("definition dump: %d definitions", found);
         fclose(f);
         logf("definition dump written to WreckingBall-defs.txt");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    })) {
         logf("definition dump failed");
     }
 }
@@ -384,7 +433,7 @@ void dump_defs(uint8_t* table) {
 std::atomic<uint8_t*> g_bigDefPatched{nullptr};
 void patch_big_def(uint8_t* table) {
     if (g_sizeTiers || g_treeObjectType < 0 || g_treeObjectType > 255) return;
-    __try {
+    guarded([&] {
         uint8_t* d = o_defLookup(table, 0xFFFF0000u | (uint32_t)(tree_def(table, true) & 0xFFFF));
         if (!d || d == g_bigDefPatched.load(std::memory_order_relaxed)) return;
         uint8_t old = d[0xC8];
@@ -392,7 +441,7 @@ void patch_big_def(uint8_t* table) {
         g_bigDefPatched.store(d);
         dlogf("big tree definition %d: object type %d -> %d (mass %.1f, break speed %.1f mph)", g_bigTreeDef, old, d[0xC8],
              *reinterpret_cast<float*>(d + 0x9C), *reinterpret_cast<float*>(d + 0xB0));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 
 // render-only definition for logs drawn with another model (see spawn_log)
@@ -433,11 +482,9 @@ uint8_t* d_defLookup(uint8_t* table, uint32_t id) {
     if (lo >= (uint32_t)CLONE_BASE && lo < (uint32_t)(CLONE_BASE + NUM_TIERS)) {
         // A broken-off piece (high 16 bits = piece index): the tree definition's own piece.
         if ((id >> 16) != 0xFFFF) return o_defLookup(table, (id & 0xFFFF0000u) | (uint32_t)(tree_def(table, false) & 0xFFFF));
-        __try {
-            return get_clone(table, (int)(lo - CLONE_BASE));
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            return o_defLookup(table, 0xFFFF0000u | (uint32_t)(tree_def(table, false) & 0xFFFF));
-        }
+        uint8_t* c = nullptr;
+        if (guarded([&] { c = get_clone(table, (int)(lo - CLONE_BASE)); })) return c;
+        return o_defLookup(table, 0xFFFF0000u | (uint32_t)(tree_def(table, false) & 0xFFFF));
     }
     return o_defLookup(table, id);
 }
@@ -456,7 +503,7 @@ int d_defModel(uint8_t* table, uint32_t id) {
 std::mutex g_sizeLock;
 std::unordered_map<uint8_t*, std::vector<uint8_t>> g_childTier; // data -> tier of each child
 float child_size(uint8_t* data, int child) {
-    std::lock_guard<std::mutex> l(g_sizeLock);
+    Lock l(g_sizeLock);
     auto it = g_childTier.find(data);
     if (it == g_childTier.end() || child < 0 || child >= (int)it->second.size()) return -1.0f;
     if (it->second[child] == BUSH_TIER) return 0.5f;
@@ -545,7 +592,7 @@ std::atomic<DefMap*> g_lastDefMap{nullptr};
 
 // table+8 and +0x10 are the list's begin and end: a list still being filled gets looked at again
 DefMap* def_map(uint8_t* table, uint8_t* list, uint8_t* end) {
-    std::lock_guard<std::mutex> l(g_defMapLock);
+    Lock l(g_defMapLock);
     for (DefMap* m : g_defMaps)
         if (m->table == table && m->list == list && m->end == end) { g_lastDefMap.store(m, std::memory_order_release); return m; }
     auto* m = new DefMap{table, list, end, false, {}};
@@ -617,7 +664,7 @@ void note_our_groups(uint8_t* data, size_t first, const Group* g, int n) {
         o.models.push_back(g[k].model);
         o.starts.push_back(g[k].start);
     }
-    std::lock_guard<std::mutex> l(g_ourLock);
+    Lock l(g_ourLock);
     g_ourGroups[data] = std::move(o);
 }
 // A stand-in for an object this map hasn't got: another tree for a tree, else the flattening
@@ -636,7 +683,7 @@ void translate_groups(uint8_t* mgr, uint8_t* data) {
     uint8_t* table = *reinterpret_cast<uint8_t**>(mgr + 0x4C8);
     if (!table || !readable(table + 8, 8)) return;
     uint8_t* list = *reinterpret_cast<uint8_t**>(table + 8);
-    std::lock_guard<std::mutex> l(g_ourLock);
+    Lock l(g_ourLock);
     auto it = g_ourGroups.find(data);
     if (it == g_ourGroups.end()) return;
     OurGroups& o = it->second;
@@ -678,7 +725,7 @@ void inject_barriers(uint8_t* data, const char* lib) {
     size_t nModels  = mdl->count(BATCH_SIZE);
     const char* events = str_at(data + 0x20);   // event IDs: this set only appears for those events
     auto note = [&](const char* name, const char* what) {
-        std::lock_guard<std::mutex> l(g_barrierLock);
+        Lock l(g_barrierLock);
         if (g_barrierNamesLogged.size() < 1500 && g_barrierNamesLogged.insert(name).second)
             dlogf("model %s (%s%s%s): %s", name, lib, *events ? ", events " : "", events, what);
     };
@@ -794,7 +841,7 @@ void inject_barriers(uint8_t* data, const char* lib) {
     for (int k = 0; k < n; ++k) g[k] = Group{runs[k].def, runs[k].batch, runs[k].start, runs[k].count, -1, 0, 0};
     note_our_groups(data, nOld, g, n);
     {
-        std::lock_guard<std::mutex> l(g_barrierLock);
+        Lock l(g_barrierLock);
         g_barrierData.insert(data);
     }
     int procs = ++g_barrierProcs;
@@ -812,7 +859,7 @@ void inspect_and_inject(uint8_t* data) {
     size_t nBillboard = vec_at(data + D_BILLBOARDS)->count(BATCH_SIZE);
 
     if (g_logLibs) {
-        std::lock_guard<std::mutex> l(g_seenLock);
+        Lock l(g_seenLock);
         if (g_seenLibs.insert(lib).second)
             dlogf("library seen: %s (groups=%zu models=%zu billboards=%zu)", lib, nGroups, nModels, nBillboard);
     }
@@ -824,7 +871,7 @@ void inspect_and_inject(uint8_t* data) {
             const char* name = "?";
             if (g[i].count > 0 && g[i].model >= 0 && (size_t)g[i].model < nModels)
                 name = str_at(mdl->first + g[i].model * BATCH_SIZE + B_NAME);
-            std::lock_guard<std::mutex> l(g_seenLock);
+            Lock l(g_seenLock);
             if (g_seenSmash.insert({g[i].def, name}).second)
                 dlogf("group: lib=%s def=%d model=%s count=%d billboards=%d", lib, g[i].def, name, g[i].count, g[i].bbCount);
         }
@@ -855,7 +902,7 @@ void inspect_and_inject(uint8_t* data) {
         bool bush    = !skip && g_bushDef > 0 && *g_bushModels && list_match(g_bushModels, name);
         float factor = model_size_factor(name);
         if (g_debug) {
-            std::lock_guard<std::mutex> l(g_seenLock);
+            Lock l(g_seenLock);
             if (g_seenModels.insert(name).second)
                 logf("tree model %s: %s, size %.2f (%d here)", name, skip ? "left solid" : bush ? "bush" : "tree", factor, cnt);
         }
@@ -890,7 +937,7 @@ void inspect_and_inject(uint8_t* data) {
     {
         std::vector<uint8_t> tiers;
         for (int k = 0; k < n; ++k) tiers.insert(tiers.end(), (size_t)runs[k].count, (uint8_t)runs[k].tier);
-        std::lock_guard<std::mutex> l(g_sizeLock);
+        Lock l(g_sizeLock);
         g_childTier[data] = std::move(tiers);
     }
     int procs = ++g_procsInjected;
@@ -904,25 +951,21 @@ void inspect_and_inject(uint8_t* data) {
 // noted about whatever was there before no longer applies.
 void forget_data(uint8_t* data) {
     {
-        std::lock_guard<std::mutex> l(g_ourLock);
+        Lock l(g_ourLock);
         g_ourGroups.erase(data);
     }
     {
-        std::lock_guard<std::mutex> l(g_sizeLock);
+        Lock l(g_sizeLock);
         g_childTier.erase(data);
     }
-    std::lock_guard<std::mutex> l(g_barrierLock);
+    Lock l(g_barrierLock);
     g_barrierData.erase(data);
 }
 
 void d_deserialize(uint8_t* data, void* archive) {
     o_deserialize(data, archive);
     forget_data(data);
-    __try {
-        inspect_and_inject(data);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        logf("exception while inspecting procedural data %p", data);
-    }
+    if (!guarded([&] { inspect_and_inject(data); })) logf("exception while inspecting procedural data %p", data);
 }
 
 // Is this collidable-cell provider one of the tree procedurals we injected?
@@ -934,13 +977,12 @@ bool is_tree_provider(uint8_t* prov, const char** name) {
     return true;
 }
 
-// (functions with __try can't hold objects that need unwinding, so the locking is done in helpers)
 bool is_barrier_data(uint8_t* data) {
-    std::lock_guard<std::mutex> l(g_barrierLock);
+    Lock l(g_barrierLock);
     return data && g_barrierData.count(data);
 }
 void d_cellAdd(uint8_t* mgr, uint8_t* msg) {
-    __try {
+    guarded([&] {
         uint8_t* prov    = *reinterpret_cast<uint8_t**>(msg + 0x60);
         const char* name = "";
         if (prov && *reinterpret_cast<uintptr_t*>(prov) == g_base + RVA_MODELS_VTABLE) {
@@ -959,15 +1001,13 @@ void d_cellAdd(uint8_t* mgr, uint8_t* msg) {
                      *reinterpret_cast<int32_t*>(prov + 0x58), count, (unsigned long long)free, slots->count(8), name, cells);
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     o_cellAdd(mgr, msg);
 }
 
 void d_cellSpawn(uint8_t* mgr, uint8_t* cell) {
     bool tree = false;
-    __try {
-        tree = is_tree_provider(*reinterpret_cast<uint8_t**>(cell + 0x20), nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    guarded([&] { tree = is_tree_provider(*reinterpret_cast<uint8_t**>(cell + 0x20), nullptr); });
     uint64_t freeBefore = *reinterpret_cast<uint64_t*>(mgr + 0x510);
     o_cellSpawn(mgr, cell);
     if (tree) {
@@ -980,7 +1020,7 @@ void d_cellSpawn(uint8_t* mgr, uint8_t* cell) {
 }
 
 void d_swap(uint8_t* mgr, uint8_t* obj) {
-    __try {
+    guarded([&] {
         int def  = *reinterpret_cast<int32_t*>(obj + 0x124);
         int proc = *reinterpret_cast<int32_t*>(obj + 0xC0);
         int kid  = *reinterpret_cast<int32_t*>(obj + 0xC4);
@@ -994,7 +1034,7 @@ void d_swap(uint8_t* mgr, uint8_t* obj) {
             }
         int n = ++g_swaps;
         if (n <= 300) dlogf("made dynamic: def=%d proc=%d child=%d %s", def, proc, kid, tree ? "<-- TREE" : "");
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     o_swap(mgr, obj);
 }
 
@@ -1038,7 +1078,7 @@ int tpl_lookup(uintptr_t tpl) {
 }
 
 void tpl_store(uintptr_t tpl, uintptr_t res, int isProc) {
-    std::lock_guard<std::mutex> l(g_tplLock);
+    Lock l(g_tplLock);
     size_t h = tpl_hash(tpl);
     for (int probe = 0; probe < 64; ++probe) {
         TplEntry& e = g_tpl[(h + probe) & (TPL_SLOTS - 1)];
@@ -1077,13 +1117,13 @@ using HolderLoadFn = void (*)(uint8_t* holder);
 HolderLoadFn o_holderLoad = nullptr;
 
 void note_template(const char* name, int isProc) {
-    std::lock_guard<std::mutex> l(g_seenLock);
+    Lock l(g_seenLock);
     if (g_tplNamesLogged.size() < 80 && g_tplNamesLogged.insert(name).second)
         dlogf("collision template: %s%s", name, isProc ? "  <-- procedural physics" : "");
 }
 void d_holderLoad(uint8_t* holder) {
     o_holderLoad(holder);
-    __try {
+    guarded([&] {
         uintptr_t tpl = *reinterpret_cast<uintptr_t*>(holder + 0x30);
         uintptr_t res = *reinterpret_cast<uintptr_t*>(holder + 0x28);
         if (!tpl || !res) return;
@@ -1097,7 +1137,7 @@ void d_holderLoad(uint8_t* holder) {
         tpl_store(tpl, res, isProc);
         if (isProc) ++g_procTemplates;
         note_template(name, isProc);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 
 using TemplateQueryFn = int (*)(uint8_t* T, const float* box, int max, uint8_t** outTris, uint8_t** outVerts, uint8_t flag);
@@ -1150,11 +1190,12 @@ int d_templateQuery(uint8_t* T, const float* box, int max, uint8_t** outTris, ui
         if (n > 0 && g_markEnabled && near_player(box, 6.0f)) record_tris(T, outTris, outVerts, n, 0, nullptr);
         return n;
     }
-    __try {
+    int kept = n;   // every triangle, if the filtering faults
+    guarded([&] {
         const float R = g_trunkRadius;
         const TrunkNode* cand[256];
         int nc = trunk_find(box[0] - 4 * R - 6, box[2] - 4 * R - 6, box[4] + 4 * R + 6, box[6] + 4 * R + 6, cand, 256);
-        if (!nc) return n;
+        if (!nc) return;
         // split into tree points and barrier points
         const TrunkNode* trees[256];
         const TrunkNode* bars[256];
@@ -1318,10 +1359,9 @@ int d_templateQuery(uint8_t* T, const float* box, int max, uint8_t** outTris, ui
             int q = (g_rqPos.load() - 1) & (NRQ - 1);
             if (g_rq[q].T == reinterpret_cast<uintptr_t>(T)) g_rq[q].removed = n - w;
         }
-        return w;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return n;
-    }
+        kept = w;
+    });
+    return kept;
 }
 
 // CWorldCollObj::OnCollision (vtable slot 0). After it, a standing tree that
@@ -1337,7 +1377,7 @@ SkillLoadFn o_destructionLoad = nullptr;
 constexpr uintptr_t RVA_DESTRUCTION_VTABLE = 0x2D4BBF0;
 void d_destructionLoad(uint8_t* skill, void* node) {
     o_destructionLoad(skill, node);
-    __try {
+    guarded([&] {
         float* rt = reinterpret_cast<float*>(skill + 0x24);
         dlogf("Wreckage skill loaded: RetriggerDelay %.2f, MaxTimeBetweenCollisions %.2f", *rt, *reinterpret_cast<float*>(skill + 0x44));
         g_destruction.store(skill);
@@ -1345,7 +1385,7 @@ void d_destructionLoad(uint8_t* skill, void* node) {
             *rt = g_wreckRetrigger;
             dlogf("Wreckage RetriggerDelay set to %.2f", *rt);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 
 // Lumberjack and Sideswipe: same RetriggerDelay field, own vtables (slot 14 = load).
@@ -1353,14 +1393,14 @@ float g_lumberjackRetrigger = 2.5f, g_sideswipeRetrigger = 5.0f;
 constexpr uintptr_t RVA_LUMBERJACK_VTABLE = 0x2D4BA28, RVA_SIDESWIPE_VTABLE = 0x2D4B270;
 SkillLoadFn o_lumberjackLoad = nullptr, o_sideswipeLoad = nullptr;
 void set_retrigger(uint8_t* skill, const char* name, float value) {
-    __try {
+    guarded([&] {
         float* rt = reinterpret_cast<float*>(skill + 0x24);
         dlogf("%s skill loaded: RetriggerDelay %.2f", name, *rt);
         if (value >= 0 && *rt >= 0 && *rt < 60) {
             *rt = value;
             dlogf("%s RetriggerDelay set to %.2f", name, *rt);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 void d_lumberjackLoad(uint8_t* skill, void* node) { o_lumberjackLoad(skill, node); set_retrigger(skill, "Lumberjack", g_lumberjackRetrigger); }
 void d_sideswipeLoad(uint8_t* skill, void* node) { o_sideswipeLoad(skill, node); set_retrigger(skill, "Sideswipe", g_sideswipeRetrigger); }
@@ -1376,7 +1416,7 @@ std::atomic<uint8_t*> g_playerCar{nullptr}; // for poles; it may be gone by then
 thread_local bool t_hitByPlayer = false;
 void apply_speed_loss(void* contact, float size, float* lossOut, float* beforeMph, float* afterMph, float* velOut, float fixedLoss = -1) {
     t_hitByPlayer = false;
-    __try {
+    guarded([&] {
         uint8_t* other = *reinterpret_cast<uint8_t**>(static_cast<uint8_t*>(contact) + 8);
         if (!other) return;
         void** vt = *reinterpret_cast<void***>(other);
@@ -1409,7 +1449,7 @@ void apply_speed_loss(void* contact, float size, float* lossOut, float* beforeMp
         *lossOut   = loss;
         *beforeMph = speed * 2.23694f;
         *afterMph  = speed * (1 - loss) * 2.23694f;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 
 // ---- extra break effects ------------------------------------------------------
@@ -1454,13 +1494,7 @@ void spawn_effects(uint8_t* mgr, const char* list, float x, float y, float z, co
         while (k && item[k - 1] == ' ') item[--k] = 0;
         const char* it = item;
         while (*it == ' ') ++it;
-        if (*it) {
-            __try {
-                spawn_effect(mgr, it, x, y, z, carVel);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                dlogf("effect %s failed", it);
-            }
-        }
+        if (*it && !guarded([&] { spawn_effect(mgr, it, x, y, z, carVel); })) dlogf("effect %s failed", it);
     }
 }
 
@@ -1592,11 +1626,11 @@ float log_length_for(float size) {
 }
 
 void push_pending(const PendingLog& p) {
-    std::lock_guard<std::mutex> l(g_pendLock);
+    Lock l(g_pendLock);
     if (g_nPend < 16) g_pend[g_nPend++] = p;
 }
 int take_pending(PendingLog* out) {
-    std::lock_guard<std::mutex> l(g_pendLock);
+    Lock l(g_pendLock);
     int n = g_nPend;
     std::memcpy(out, g_pend, sizeof(PendingLog) * n);
     g_nPend = 0;
@@ -1619,7 +1653,7 @@ void queue_log(uint8_t* obj, float x, float y, float z, const float* carVel, flo
     p.length = std::max(p.length, 0.9f);
     p.tilt = g_logTilt; p.spin = g_logSpin; p.speedK = g_logSpeed; p.up = g_logUp; p.height = g_logHeight;
     p.byPlayer = t_hitByPlayer;   // set by apply_speed_loss, just before, on this thread
-    std::lock_guard<std::mutex> l(g_pendLock);
+    Lock l(g_pendLock);
     if (g_nPend < 16) g_pend[g_nPend++] = p;
 }
 
@@ -1760,7 +1794,7 @@ uint8_t* pole_body_def(uint8_t* table, uint32_t srcId, float half) {
 std::string hexdump(const uint8_t* p, size_t n);
 uint32_t log_body_def(uint8_t* table, uint32_t mid, float lenS, float thickS, int model) {
     static std::mutex lock;
-    std::lock_guard<std::mutex> l(lock);
+    Lock l(lock);
     static uint64_t tick = 0;
     ++tick;
     const int lq = (int)std::lround(lenS * 4), tq = (int)std::lround(thickS * 4);
@@ -2105,7 +2139,7 @@ std::atomic<int> g_treeSwaps{0};
 void d_breakPieces(uint8_t* mgr, uint8_t* obj) {
     uint32_t keep = 0;
     bool swapped = false;
-    __try {
+    guarded([&] {
         find_presentation(mgr);
         uint32_t id = *reinterpret_cast<uint32_t*>(obj + 0x124);
         int def = (int)(id & 0xFFFF);
@@ -2134,7 +2168,7 @@ void d_breakPieces(uint8_t* mgr, uint8_t* obj) {
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     o_breakPieces(mgr, obj);
     if (swapped) *reinterpret_cast<uint32_t*>(obj + 0x124) = keep;
 }
@@ -2235,7 +2269,7 @@ void on_whole_model(FH2Context* c, void*) {
 
 uint64_t d_tpBind(uint8_t* tp, int slot, int model, const float* m, void* key) {
     uint64_t r = o_tpBind(tp, slot, model, m, key);
-    __try {
+    guarded([&] {
         if (slot >= 0 && slot < 0x1000) {
             g_trackPres.store(tp);
             g_slotTp[slot].store(tp);
@@ -2249,7 +2283,7 @@ uint64_t d_tpBind(uint8_t* tp, int slot, int model, const float* m, void* key) {
             g_slotRender[slot].inst.store(*reinterpret_cast<uint8_t**>(tp + 0x38 + slot * 8));
             g_slotRender[slot].node.store(nodes ? reinterpret_cast<uint8_t**>(nodes)[idx] : nullptr);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     return r;
 }
 
@@ -2264,7 +2298,7 @@ int g_nLive = 0;
 std::mutex g_liveLock;
 
 void track_log(int slot, uint8_t* obj, uint32_t id, float length, float thick, float down) {
-    std::lock_guard<std::mutex> l(g_liveLock);
+    Lock l(g_liveLock);
     if (g_nLive == 64) { std::memmove(g_live, g_live + 1, sizeof(LiveLog) * 63); --g_nLive; }
     g_live[g_nLive++] = LiveLog{slot, obj, id, 0, length, thick, down};
 }
@@ -2371,7 +2405,7 @@ uint8_t* current_node(int slot) {
     return nb[idx];
 }
 void update_live_logs(uint8_t* mgr) {
-    std::lock_guard<std::mutex> l(g_liveLock);
+    Lock l(g_liveLock);
     MsvcVector* slots = vec_at(mgr + 0x290);
     int w = 0;
     for (int i = 0; i < g_nLive; ++i) {
@@ -2645,9 +2679,7 @@ void find_presentation(uint8_t* mgr) {
     const ULONGLONG now = GetTickCount64();
     ULONGLONG next      = g_presNext.load(std::memory_order_relaxed);
     if (now < next || !g_presNext.compare_exchange_strong(next, now + 500)) return;
-    __try {
-        track_presentation(mgr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    guarded([&] { track_presentation(mgr); });
 }
 // ---- solid pylons: placed models the game gives no collision ------------------------
 // FRA_OBJ_Pylon_ArrowShaped (8616-8618, the big square concrete electricity pylons) has no
@@ -2829,7 +2861,7 @@ void learn_tri_convention(uint8_t** tris, uint8_t** verts, int n) {
 
 void learn_locked(uint8_t** tris, uint8_t** verts, int n) {
     static std::mutex lm;
-    std::lock_guard<std::mutex> l(lm);
+    Lock l(lm);
     learn_tri_convention(tris, verts, n);
 }
 using GetPolysFn = int (*)(void* world, const float* box, int max, uint8_t** tris, uint8_t** verts, uint8_t flags);
@@ -2837,10 +2869,10 @@ GetPolysFn o_getPolys = nullptr;
 int d_getPolys(void* world, const float* box, int max, uint8_t** tris, uint8_t** verts, uint8_t flags) {
     int n = o_getPolys(world, box, max, tris, verts, flags);
     if (!g_solidOn) return n;
-    __try {
+    guarded([&] {
         int conv = g_triConv.load(std::memory_order_relaxed);
         if (conv == 0 && n > 0) learn_locked(tris, verts, n);
-        if (conv != 1) return n;
+        if (conv != 1) return;
         SolidPole* arr = g_solids.load(std::memory_order_acquire);
         int ns = g_nSolids.load(std::memory_order_acquire);
         for (int i = 0; arr && i < ns; ++i) {
@@ -2854,7 +2886,7 @@ int d_getPolys(void* world, const float* box, int max, uint8_t** tris, uint8_t**
             }
             g_solidAdded.fetch_add(1, std::memory_order_relaxed);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     return n;
 }
 
@@ -3005,20 +3037,20 @@ void break_pole(uint8_t* mgr, Pole& pl, const float* vel) {
     // have gone since (a car change) and its memory be another car's now, and a simulation restart
     // gives every car new dynamics (0x140FAABE0), whose old block can go to an AI car's. So its
     // dynamics are looked up again through the car, with sread: still the player's (kind 0), and
-    // still CCarDynamics. __try only covers the calls.
+    // still CCarDynamics.
     if (const uint64_t car = reinterpret_cast<uint64_t>(g_playerCar.load())) {
         int32_t kind       = -1;
         const uint64_t dyn = sread(car + 0x4D08, &kind, sizeof kind) && kind == 0 ? srd<uint64_t>(car + 0x4C08) : 0;
         const uint64_t vt  = dyn ? srd<uint64_t>(dyn) : 0;
         const uint64_t get = vt ? srd<uint64_t>(vt + 0x288) : 0;
         if (get && srd<uint64_t>(vt + 0x290) == g_base + 0x12E3CF0) {
-            __try {
+            guarded([&] {
                 void* d = reinterpret_cast<void*>(dyn);
                 alignas(16) float v[4];
                 reinterpret_cast<float* (*)(void*, float*)>(get)(d, v);
                 alignas(16) float nv[4] = {v[0] * (1 - g_poleSpeedLoss), v[1], v[2] * (1 - g_poleSpeedLoss), v[3]};
                 reinterpret_cast<void (*)(void*, const float*)>(g_base + 0x12E3CF0)(d, nv);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            });
         }
     }
     float cv[4] = {vel[0], vel[1], vel[2], 0};
@@ -3199,55 +3231,39 @@ void d_mgrUpdate(uint8_t* mgr, float a, float b) {
         static int crashes = 0, pause = 0;
         if (pause > 0) {
             --pause;
-        } else {
-            __try {
-                update_poles(mgr);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                forget_poles();
-                g_poleTp = nullptr;
-                pause    = 120;
-                if (++crashes >= 20) { logf("poles crashed %d times; turned off", crashes); g_poles = 0; }
-                else logf("poles crashed; trying again shortly");
-            }
+        } else if (!guarded([&] { update_poles(mgr); })) {
+            forget_poles();
+            g_poleTp = nullptr;
+            pause    = 120;
+            if (++crashes >= 20) { logf("poles crashed %d times; turned off", crashes); g_poles = 0; }
+            else logf("poles crashed; trying again shortly");
         }
     } else if (!g_trackScanOff) {
         // the poles are off: still look for the track presentation and the solid pylons
         static int frame = 0, crashes = 0;
-        if ((frame++ % 30) == 0) {
-            __try {
-                scan_without_poles(mgr);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                if (++crashes >= 20) { logf("track scan with the poles off crashed %d times; turned off", crashes); g_trackScanOff = true; }
-                else logf("track scan with the poles off crashed; trying again shortly");
-            }
+        if ((frame++ % 30) == 0 && !guarded([&] { scan_without_poles(mgr); })) {
+            if (++crashes >= 20) { logf("track scan with the poles off crashed %d times; turned off", crashes); g_trackScanOff = true; }
+            else logf("track scan with the poles off crashed; trying again shortly");
         }
     }
-    if (g_logProbe) { __try { piece_report(mgr); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-    __try { update_debris(mgr); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("debris clean-up crashed; turned off"); g_debrisLifetime = g_debrisDistance = 0; }
+    if (g_logProbe) guarded([&] { piece_report(mgr); });
+    if (!guarded([&] { update_debris(mgr); })) { logf("debris clean-up crashed; turned off"); g_debrisLifetime = g_debrisDistance = 0; }
     if (g_markEnabled) {
         static bool down = false;
         bool now = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        if (now && !down) {
-            __try { mark_dump(mgr); } __except (EXCEPTION_EXECUTE_HANDLER) { logf("mark failed"); }
-        }
+        if (now && !down && !guarded([&] { mark_dump(mgr); })) logf("mark failed");
         down = now;
     }
-    if (g_nLive) {
-        __try {
-            update_live_logs(mgr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            logf("log stretching crashed; turned off");
-            g_logStretch = 0; g_logProbe = 0; g_nLive = 0;
-        }
+    if (g_nLive && !guarded([&] { update_live_logs(mgr); })) {
+        logf("log stretching crashed; turned off");
+        g_logStretch = 0; g_logProbe = 0; g_nLive = 0;
     }
     if (!g_nPend) return;
     PendingLog local[16];
     int n = take_pending(local);
     for (int i = 0; i < n; ++i) {
         if (local[i].mgr != mgr) continue;
-        __try {
-            spawn_log(local[i]);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (!guarded([&] { spawn_log(local[i]); })) {
             logf("log %d: spawning %u:%u crashed; logs are off for this session", local[i].n, local[i].c.def, local[i].c.piece);
             g_logs = 0;
         }
@@ -3255,7 +3271,7 @@ void d_mgrUpdate(uint8_t* mgr, float a, float b) {
 }
 
 void add_broken(float x, float y, float z) {
-    std::lock_guard<std::mutex> l(g_brokenLock);
+    Lock l(g_brokenLock);
     int i = g_nBroken.load();
     if (i < MAX_BROKEN) {
         g_broken[i] = Broken{x, y, z};
@@ -3269,15 +3285,15 @@ OnCollisionFn o_onCollision = nullptr;
 void d_onCollision(uint8_t* obj, void* contact) {
     int before = 0, proc = -1;
     float x = 0, y = 0, z = 0;
-    __try {
+    guarded([&] {
         before = *reinterpret_cast<int32_t*>(obj + 0x148);
         proc   = *reinterpret_cast<int32_t*>(obj + 0xC0);
         const float* t = reinterpret_cast<const float*>(obj + 0xA0);
         x = t[0]; y = t[1]; z = t[2];
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
     if (before == 0 && g_barrierNeedGround && is_barrier_proc(proc)) {
         bool solid = false;
-        __try {
+        guarded([&] {
             const TrunkNode* pts[64];
             int np = trunk_find(x - 1.5f, z - 1.5f, x + 1.5f, z + 1.5f, pts, 64);
             const TrunkNode* best = nullptr;
@@ -3294,11 +3310,11 @@ void d_onCollision(uint8_t* obj, void* contact) {
                     dlogf("barrier kept solid (no ground seen behind it yet): proc=%d child=%d at (%.1f, %.1f, %.1f), sides %d", proc,
                          *reinterpret_cast<int32_t*>(obj + 0xC4), x, y, z, g_barInfo[best - g_trunkPool].flags.load() & 3);
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        });
         if (solid) return;   // no break: it stays a solid barrier, like the game made it
     }
     o_onCollision(obj, contact);
-    __try {
+    guarded([&] {
         int after = *reinterpret_cast<int32_t*>(obj + 0x148);
         if (before == 0 && after == 0 && is_barrier_proc(proc)) {
             static std::atomic<int> nh{0};
@@ -3362,7 +3378,7 @@ void d_onCollision(uint8_t* obj, void* contact) {
                  size, proc, *reinterpret_cast<int32_t*>(obj + 0xC4), before, after, x, y, z, before_mph, after_mph, loss * 100, g_nBroken.load());
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    });
 }
 
 // ---- setup ------------------------------------------------------------------
